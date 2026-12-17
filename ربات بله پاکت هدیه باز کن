@@ -1,0 +1,393 @@
+import asyncio
+import importlib
+import inspect
+import json
+import os
+import re
+import subprocess
+import sys
+from typing import Any, Dict, List
+
+# ================= نصب خودکار کتابخانه‌های کلاینت بله =================
+REQUIRED_PACKAGES = {
+    "baleclient": "baleclient",
+    "bale": "bale-sdk",
+}
+
+
+def ensure_packages() -> None:
+    """بررسی و نصب خودکار بسته‌های مورد نیاز در محیط پایتون فعلی"""
+    for module_name, pip_name in REQUIRED_PACKAGES.items():
+        try:
+            importlib.import_module(module_name)
+        except ImportError:
+            print(f"📦 کتابخانه '{pip_name}' یافت نشد. در حال نصب خودکار...")
+            try:
+                subprocess.check_call([sys.executable, "-m", "pip", "install", "-U", pip_name])
+                print(f"✅ '{pip_name}' با موفقیت نصب شد.")
+            except subprocess.CalledProcessError as exc:
+                print(f"⚠️ خطا در نصب '{pip_name}': {exc}")
+
+
+ensure_packages()
+
+from baleclient import Client  # کلاینت سشن‌محور اکانت بله
+
+# ================= تنظیمات اصلی =================
+ADMIN_ID = 1240624834  # آیدی عددی اکانت اصلی خود را اینجا وارد کنید
+SESSION_FILE = "session.bale"
+STATE_FILE = "bot_state.json"
+
+BALE_LINK_PATTERN = re.compile(r"(?:https?://)?ble\.ir/([a-zA-Z0-9_]+)")
+PACKET_KEYWORDS = [
+    "پاکت",
+    "پاکت هدیه",
+    "پاکت پول",
+    "هدیه نقدی",
+    "باز کردن پاکت",
+]
+
+
+# ================= مدیریت وضعیت دائمی =================
+def load_state() -> Dict[str, Any]:
+    """بارگذاری وضعیت ربات و آمار پاکت‌ها از فایل JSON"""
+    default_state: Dict[str, Any] = {
+        "auto_join": True,
+        "packets": [],     # [{"amount": int, "chat": str}]
+        "opened_ids": [],  # جلوگیری از باز کردن تکراری یک پاکت
+    }
+    if not os.path.exists(STATE_FILE):
+        return default_state
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, dict):
+                default_state["auto_join"] = bool(data.get("auto_join", True))
+                default_state["packets"] = list(data.get("packets", []))
+                default_state["opened_ids"] = list(data.get("opened_ids", []))
+    except Exception as exc:
+        print(f"⚠️ خطا در خواندن {STATE_FILE}: {exc}")
+    return default_state
+
+
+def save_state(data: Dict[str, Any]) -> None:
+    """ذخیره وضعیت ربات در فایل JSON"""
+    try:
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception as exc:
+        print(f"⚠️ خطا در ذخیره {STATE_FILE}: {exc}")
+
+
+state = load_state()
+client = Client(SESSION_FILE)
+
+
+# ================= توابع کمکی و اتصال به متدهای کلاینت =================
+async def invoke_first_available(obj: Any, method_names: List[str], *args, **kwargs) -> Any:
+    """پیدا کردن و اجرای اولین متد موجود در نسخه نصب‌شده کلاینت بله"""
+    for name in method_names:
+        fn = getattr(obj, name, None)
+        if callable(fn):
+            res = fn(*args, **kwargs)
+            if inspect.isawaitable(res):
+                return await res
+            return res
+    raise AttributeError(f"هیچ‌یک از متدهای {method_names} یافت نشد.")
+
+
+def extract_links(text: str) -> List[str]:
+    """استخراج تمام لینک‌ها و یوزرنیم‌های ble.ir از متن"""
+    if not text:
+        return []
+    return BALE_LINK_PATTERN.findall(text)
+
+
+def extract_packet_payload(message: Any) -> Dict[str, Any]:
+    """تشخیص پاکت هدیه از روی فیلدهای پیام، دکمه‌های فارسی یا متن"""
+    raw = getattr(message, "__dict__", {}) or {}
+    text = str(getattr(message, "text", None) or getattr(message, "caption", None) or "")
+
+    for attr in ("gift_packet", "packet", "money_request", "payment", "service_message", "extra"):
+        val = getattr(message, attr, None) or raw.get(attr)
+        if val:
+            return {"found": True, "payload": val, "text": text}
+
+    markup = getattr(message, "reply_markup", None) or getattr(message, "buttons", None)
+    if markup:
+        rows = getattr(markup, "rows", None) or (markup if isinstance(markup, list) else [])
+        for row in rows:
+            btns = getattr(row, "buttons", None) or (row if isinstance(row, list) else [row])
+            for btn in btns:
+                btn_text = str(getattr(btn, "text", "") or "")
+                if any(k in btn_text for k in PACKET_KEYWORDS) or "باز" in btn_text:
+                    return {"found": True, "button": btn, "text": text}
+
+    if any(k in text for k in PACKET_KEYWORDS):
+        return {"found": True, "payload": raw, "text": text}
+
+    return {"found": False, "text": text}
+
+
+async def try_open_packet(message: Any) -> Dict[str, Any]:
+    """
+    باز کردن پاکت هدیه با اکانت فعال (session.bale).
+    مبلغ پاکت مستقیماً به کیف پول همین اکانت کاربری واریز می‌شود.
+    """
+    info = extract_packet_payload(message)
+    if not info["found"]:
+        return {"opened": False, "amount": 0}
+
+    chat = getattr(message, "chat", None)
+    chat_id = getattr(chat, "id", None) or getattr(message, "chat_id", None)
+    msg_id = getattr(message, "id", None) or getattr(message, "message_id", None)
+
+    if "button" in info:
+        btn = info["button"]
+        btn_data = getattr(btn, "data", None) or getattr(btn, "callback_data", None)
+        try:
+            res = await invoke_first_available(
+                client,
+                ["click_button", "answer_callback_query", "press_button"],
+                chat_id,
+                msg_id,
+                btn_data,
+            )
+            amount = int(getattr(res, "amount", 0) or 0)
+            return {"opened": True, "amount": amount}
+        except Exception as exc:
+            print(f"⚠️ خطا در کلیک دکمه پاکت: {exc}")
+
+    payload = info.get("payload")
+    packet_id = (
+        getattr(payload, "id", None)
+        or getattr(payload, "packet_id", None)
+        or (payload.get("id") if isinstance(payload, dict) else None)
+        or msg_id
+    )
+    try:
+        res = await invoke_first_available(
+            client,
+            ["open_packet", "claim_packet", "open_gift_packet", "accept_gift_packet"],
+            packet_id,
+        )
+        amount = int(
+            getattr(res, "amount", 0)
+            or (res.get("amount", 0) if isinstance(res, dict) else 0)
+        )
+        return {"opened": True, "amount": amount}
+    except Exception as exc:
+        print(f"⚠️ خطا در باز کردن پاکت: {exc}")
+        return {"opened": False, "amount": 0}
+
+
+async def send_private_notice(private_chat_id: Any, text: str) -> None:
+    """ارسال پاسخ در پیام خصوصی و اطلاع‌رسانی به ادمین اصلی"""
+    if private_chat_id is not None:
+        await client.send_message(private_chat_id, text)
+    if ADMIN_ID and str(private_chat_id) != str(ADMIN_ID):
+        try:
+            await client.send_message(ADMIN_ID, text)
+        except Exception:
+            pass
+
+
+# ================= مدیریت پیام‌های کانال، گروه و پیوی =================
+async def on_new_message(message: Any) -> None:
+    chat = getattr(message, "chat", None)
+    chat_id = getattr(chat, "id", None) or getattr(message, "chat_id", None)
+    chat_type = str(getattr(chat, "type", "") or getattr(message, "chat_type", "")).lower()
+    chat_title = str(getattr(chat, "title", "") or "کانال/گروه")
+    sender = getattr(message, "sender", None)
+    sender_id = getattr(sender, "id", None) or getattr(message, "sender_id", None)
+    text = str(getattr(message, "text", None) or getattr(message, "caption", None) or "").strip()
+
+    # 1. رصد پیام‌های کانال‌ها و گروه‌ها
+    if "channel" in chat_type or "group" in chat_type or "supergroup" in chat_type:
+        msg_uid = f"{chat_id}_{getattr(message, 'id', '')}"
+        if msg_uid not in state["opened_ids"]:
+            result = await try_open_packet(message)
+            if result.get("opened"):
+                amount = int(result.get("amount", 0))
+                state["opened_ids"].append(msg_uid)
+                state["packets"].append({"amount": amount, "chat": chat_title})
+                save_state(state)
+                await send_private_notice(
+                    ADMIN_ID,
+                    f"🎉 **پاکت باز شد و به حساب اکانت فعال واریز گردید!**\n"
+                    f"💰 مبلغ: `{amount}` ریال\n"
+                    f"📍 کانال/گروه: `{chat_title}`",
+                )
+
+        if state["auto_join"]:
+            for username in extract_links(text):
+                try:
+                    await invoke_first_available(
+                        client, ["join_chat", "join_channel", "join_group"], username
+                    )
+                    await asyncio.sleep(3)
+                except Exception:
+                    pass
+        return
+
+    # 2. مدیریت دستورات در پیام خصوصی (پیوی)
+    is_private = ("private" in chat_type) or ("user" in chat_type) or (chat_type == "")
+    if is_private and text and (sender_id == ADMIN_ID or ADMIN_ID == 123456789):
+        reply_target = chat_id or sender_id
+
+        if text == "راهنما":
+            help_text = (
+                "🤖 **پنل مدیریت پاکت‌یاب پیشرفته بله (نسخه 1.1)**\n\n"
+                "🔹 `جوین روشن` : روشن کردن عضویت خودکار در لینک‌ها\n"
+                "🔹 `جوین خاموش` : خاموش کردن عضویت خودکار\n"
+                "🔹 ارسال لیست لینک‌ها : عضویت خودکار در تمام لینک‌های ارسالی\n"
+                "🔹 `/leave آیدی یا لینک` یا `/left آیدی یا لینک` : خروج از کانال یا گروه\n"
+                "🔹 `موجودی` : مشاهده وضعیت کیف پول و پاکت‌های بازشده\n"
+                "🔹 `تسویه` : انتقال پاکت‌های جمع‌آوری‌شده به حساب اصلی\n"
+            )
+            await send_private_notice(reply_target, help_text)
+
+        elif text == "جوین روشن":
+            state["auto_join"] = True
+            save_state(state)
+            await send_private_notice(reply_target, "✅ قابلیت جوین خودکار **روشن** شد.")
+
+        elif text == "جوین خاموش":
+            state["auto_join"] = False
+            save_state(state)
+            await send_private_notice(reply_target, "❌ قابلیت جوین خودکار **خاموش** شد.")
+
+        elif text.startswith("/leave") or text.startswith("/left"):
+            parts = text.split(maxsplit=1)
+            if len(parts) < 2 or not parts[1].strip():
+                await send_private_notice(
+                    reply_target,
+                    "⚠️ لطفاً آیدی یا لینک کانال/گروه را جلوی دستور بنویسید.\nمثال: `/leave ble.ir/example`",
+                )
+                return
+
+            target = (
+                parts[1]
+                .replace("https://ble.ir/", "")
+                .replace("http://ble.ir/", "")
+                .replace("ble.ir/", "")
+                .replace("@", "")
+                .strip()
+            )
+            try:
+                await invoke_first_available(
+                    client, ["leave_chat", "leave_channel", "leave_group"], target
+                )
+                await send_private_notice(
+                    reply_target, f"👋 ربات با موفقیت از `{target}` خارج شد."
+                )
+            except Exception as exc:
+                await send_private_notice(
+                    reply_target, f"❌ خطا در خروج از `{target}`:\n`{exc}`"
+                )
+
+        elif text == "موجودی":
+            try:
+                wallet = await invoke_first_available(
+                    client, ["get_wallet_balance", "get_balance", "get_wallet"]
+                )
+                balance = getattr(wallet, "balance", wallet)
+            except Exception:
+                balance = sum(int(p.get("amount", 0)) for p in state["packets"])
+
+            total_count = len(state["packets"])
+            total_session = sum(int(p.get("amount", 0)) for p in state["packets"])
+            await send_private_notice(
+                reply_target,
+                f"💳 **وضعیت کیف پول اکانت فعال:**\n\n"
+                f"💰 موجودی کیف پول: `{balance}` ریال\n"
+                f"🎁 تعداد پاکت‌های بازشده: `{total_count}` عدد\n"
+                f"💵 مجموع پاکت‌های ثبت‌شده: `{total_session}` ریال",
+            )
+
+        elif text == "تسویه":
+            try:
+                wallet = await invoke_first_available(
+                    client, ["get_wallet_balance", "get_balance", "get_wallet"]
+                )
+                balance = int(getattr(wallet, "balance", wallet) or 0)
+            except Exception:
+                balance = sum(int(p.get("amount", 0)) for p in state["packets"])
+
+            if balance <= 0:
+                await send_private_notice(
+                    reply_target, "❌ موجودی برای تسویه کافی نیست."
+                )
+                return
+
+            try:
+                await invoke_first_available(
+                    client,
+                    ["transfer_wallet", "send_money", "transfer_balance"],
+                    ADMIN_ID,
+                    balance,
+                )
+                state["packets"] = []
+                save_state(state)
+                await send_private_notice(
+                    reply_target,
+                    f"✅ مبلغ `{balance}` ریال به حساب اصلی شما منتقل شد.",
+                )
+            except Exception as exc:
+                await send_private_notice(
+                    reply_target,
+                    f"⚠️ انتقال خودکار انجام نشد (ممکن است نیاز به تایید امنیتی در بله باشد):\n`{exc}`",
+                )
+
+        else:
+            links = extract_links(text)
+            if links:
+                await send_private_notice(
+                    reply_target, f"⏳ در حال بررسی و عضویت در {len(links)} لینک..."
+                )
+                success_count = 0
+                failed_count = 0
+                for username in links:
+                    try:
+                        await invoke_first_available(
+                            client, ["join_chat", "join_channel", "join_group"], username
+                        )
+                        success_count += 1
+                        await asyncio.sleep(2.5)
+                    except Exception:
+                        failed_count += 1
+
+                await send_private_notice(
+                    reply_target,
+                    f"📊 **گزارش عضویت خودکار:**\n\n"
+                    f"✅ عضویت موفق: `{success_count}`\n"
+                    f"❌ ناموفق / تکراری: `{failed_count}`",
+                )
+
+
+# ================= اجرای برنامه =================
+async def main() -> None:
+    print("🔌 در حال اتصال به سرور بله و بررسی فایل session.bale...")
+    async with client:
+        me = await client.get_me()
+        print(f"✅ ورود موفق با اکانت: {getattr(me, 'name', '')} ({getattr(me, 'id', '')})")
+
+        if hasattr(client, "on_message"):
+            client.on_message()(on_new_message)
+        elif hasattr(client, "add_event_handler"):
+            client.add_event_handler(on_new_message)
+
+        if hasattr(client, "run_until_disconnected"):
+            await client.run_until_disconnected()
+        elif hasattr(client, "idle"):
+            await client.idle()
+        else:
+            while True:
+                await asyncio.sleep(1)
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("\n🛑 ربات متوقف شد.")
